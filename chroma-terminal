@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""Chroma Terminal: colour terminal window borders on Hyprland by project or agent.
+
+Project mode (the default): a terminal running a coding agent (claude, codex,
+pi, ...) gets its project's colour. Each project's colour is picked from the
+palette by its name, and open projects are kept at least one palette step
+apart so they're easy to tell apart. An agent outside any project is
+coloured like a project of its own.
+
+Agent mode: the colour says which agent runs there, every Claude window
+one colour, every Codex window another.
+
+A plain terminal keeps the theme's border (unless plain_terminals is on).
+
+The project is the git repository of the agent's folder (of the shell's
+folder when no agent runs). Git worktrees count as their main repository.
+Outside a repository, the folder name is used.
+
+Usage:
+  chroma-terminal                run (start it with the desktop)
+  chroma-terminal --toggle       switch between project and agent colours
+  chroma-terminal --once         colour every terminal once, print the choices
+  chroma-terminal --init-config  write the default config to edit
+
+Config: $XDG_CONFIG_HOME/chroma-terminal/config.toml, read again on save.
+Needs Hyprland with the Lua config (tested on 0.57) and Python 3.11 or newer.
+https://github.com/PushMotta/Chroma_Terminal
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+
+HOME = os.path.expanduser("~")
+CONFIG_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                           "chroma-terminal", "config.toml")
+MODE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                         "chroma-terminal", "mode")
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+PID_FILE = os.path.join(RUNTIME_DIR, "chroma-terminal.pid")
+
+RESCAN_SECONDS = 5       # catch changes that come without a title change
+DEBOUNCE_SECONDS = 0.4   # agents animate their titles; don't react to every frame
+TAG_PREFIX = "chroma-"
+
+DEFAULT_CONFIG = """\
+# Chroma Terminal: terminal border colours by project or agent.
+# Saved changes apply at once. Colours are "#rrggbb".
+
+# Colour plain terminals (no agent running) by project too.
+# false keeps the theme's border on them.
+plain_terminals = false
+
+# How much darker unfocused windows are. 1.0 = the same colour.
+inactive_dim = 0.8
+
+# Window classes that count as terminals (see `hyprctl clients`).
+terminals = ["foot", "footclient", "kitty", "Alacritty", "com.mitchellh.ghostty"]
+
+# Project mode picks each project's colour from this list. Open projects are
+# kept at least one step apart, so neighbours should look different enough
+# and the list should go round the colour wheel.
+palette = [
+    "#f4a6b8",  # rose
+    "#f7be8f",  # peach
+    "#eedb8e",  # butter
+    "#a8e2b0",  # mint
+    "#92d8d3",  # teal
+    "#9fc8f0",  # sky
+    "#adb4f2",  # periwinkle
+    "#ccaaee",  # lavender
+    "#eeaada",  # orchid
+]
+
+# Fixed colours for some projects, by the git repository's folder name.
+[projects]
+# "my-app" = "#9fc8f0"
+
+# Agents, found by process name, and their colour in agent mode.
+# Add a line to teach it a new agent.
+[agents]
+claude = "#f7be8f"        # peach
+codex = "#a8e2b0"         # mint
+pi = "#ccaaee"            # lavender
+agy = "#9fc8f0"           # sky
+gemini = "#9fc8f0"        # sky
+opencode = "#eedb8e"      # butter
+maestro = "#eeaada"       # orchid
+hermes = "#92d8d3"        # teal
+qwen = "#adb4f2"          # periwinkle
+aider = "#f4a6b8"         # rose
+cursor-agent = "#f4a6b8"
+crush = "#f4a6b8"
+goose = "#f4a6b8"
+"""
+
+
+# ---------- config ----------
+
+def parse_colour(value, where):
+    text = str(value).strip().lstrip("#")
+    if len(text) != 6:
+        raise ValueError(f"{where}: {value!r} is not a #rrggbb colour")
+    try:
+        return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        raise ValueError(f"{where}: {value!r} is not a #rrggbb colour") from None
+
+
+class Config:
+    def __init__(self, data):
+        self.plain_terminals = bool(data.get("plain_terminals", False))
+        self.inactive_dim = float(data.get("inactive_dim", 0.8))
+        if not 0 <= self.inactive_dim <= 1:
+            raise ValueError("inactive_dim must be between 0 and 1")
+        self.terminals = set(data.get("terminals", []))
+        self.palette = [parse_colour(c, "palette") for c in data.get("palette", [])]
+        if not self.palette:
+            raise ValueError("palette needs at least one colour")
+        self.projects = {k: parse_colour(v, f"projects.{k}") for k, v in data.get("projects", {}).items()}
+        self.agents = {k: parse_colour(v, f"agents.{k}") for k, v in data.get("agents", {}).items()}
+
+
+def load_config():
+    """The config, the file's mtime (None when built in), and any error."""
+    defaults = tomllib.loads(DEFAULT_CONFIG)
+    try:
+        mtime = os.stat(CONFIG_FILE).st_mtime
+    except OSError:
+        return Config(defaults), None, None
+    try:
+        with open(CONFIG_FILE, "rb") as f:
+            data = tomllib.load(f)
+        merged = {**defaults, **data}
+        return Config(merged), mtime, None
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
+        return None, mtime, str(e)
+
+
+def init_config():
+    if os.path.exists(CONFIG_FILE):
+        sys.exit(f"{CONFIG_FILE} already exists")
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        f.write(DEFAULT_CONFIG)
+    print(f"wrote {CONFIG_FILE}")
+
+
+def notify(text, timeout_ms=1500):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "Chroma Terminal", "-t", str(timeout_ms),
+                        "-h", "string:x-canonical-private-synchronous:chroma-terminal", text],
+                       check=False)
+
+
+# ---------- mode ----------
+
+def read_mode():
+    try:
+        with open(MODE_FILE) as f:
+            return "agent" if f.read().strip() == "agent" else "project"
+    except OSError:
+        return "project"
+
+
+def toggle():
+    mode = "project" if read_mode() == "agent" else "agent"
+    os.makedirs(os.path.dirname(MODE_FILE), exist_ok=True)
+    with open(MODE_FILE, "w") as f:
+        f.write(mode + "\n")
+    try:
+        with open(PID_FILE) as f:
+            os.kill(int(f.read().strip()), signal.SIGUSR1)
+    except (OSError, ValueError):
+        pass  # not running; it reads the mode when it starts
+    notify("Project colours" if mode == "project" else "Agent colours")
+
+
+# ---------- colours ----------
+
+def palette_slot(name, size):
+    """The palette colour a project gets when nothing else is using it."""
+    return int.from_bytes(hashlib.sha1(name.encode()).digest()[:4], "big") % size
+
+
+def hex6(rgb):
+    return "{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def rgba(rgb, alpha=0xFF):
+    return "rgba({:02x}{:02x}{:02x}{:02x})".format(*rgb, alpha)
+
+
+def dim(rgb, amount):
+    return tuple(round(v * amount) for v in rgb)
+
+
+# ---------- processes ----------
+
+def process_table():
+    """pid -> (ppid, names) for every process."""
+    table = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                stat = f.read().decode(errors="replace")
+            comm = stat[stat.index("(") + 1:stat.rindex(")")]
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        except (OSError, ValueError):
+            continue
+        # Scripts run as "node /path/agent" or "python agent": look at the
+        # first few arguments too.
+        names = {comm}
+        names.update(os.path.basename(a) for a in args[:3])
+        table[pid] = (ppid, names)
+    return table
+
+
+def descendants(table, root):
+    """Descendants of root, breadth first, with their depth."""
+    children = {}
+    for pid, (ppid, _) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    out, queue = [], [(root, 0)]
+    while queue:
+        pid, depth = queue.pop(0)
+        for child in sorted(children.get(pid, [])):
+            out.append((child, depth + 1))
+            queue.append((child, depth + 1))
+    return out
+
+
+def cwd_of(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def project_name(path):
+    """Name of the git repository holding path, else the folder's name."""
+    if not path:
+        return None
+    d = path
+    while True:
+        git = os.path.join(d, ".git")
+        if os.path.isdir(git):
+            return os.path.basename(d)
+        if os.path.isfile(git):
+            # A worktree: ".git" names <main>/.git/worktrees/<name>.
+            try:
+                with open(git) as f:
+                    line = f.read().strip()
+                gitdir = line.split(":", 1)[1].strip()
+                if not os.path.isabs(gitdir):
+                    gitdir = os.path.normpath(os.path.join(d, gitdir))
+                marker = os.sep + ".git" + os.sep + "worktrees" + os.sep
+                if marker in gitdir:
+                    return os.path.basename(gitdir.split(marker)[0])
+            except (OSError, IndexError):
+                pass
+            return os.path.basename(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    if path in (HOME, "/"):
+        return None
+    return os.path.basename(path.rstrip("/"))
+
+
+def inspect(table, terminal_pid, agents):
+    """(project, agent) for the terminal whose process is terminal_pid."""
+    procs = descendants(table, terminal_pid)
+    agent_pid = agent = None
+    for pid, _ in procs:
+        hit = agents & table[pid][1]
+        if hit:
+            agent_pid, agent = pid, sorted(hit)[0]
+            break
+    if agent_pid:
+        folder = cwd_of(agent_pid)
+    elif procs:
+        # The most deeply nested process is the one in the foreground.
+        deepest = max(procs, key=lambda p: (p[1], p[0]))[0]
+        folder = cwd_of(deepest)
+    else:
+        folder = None
+    return project_name(folder), agent
+
+
+# ---------- Hyprland ----------
+
+def hypr_dir():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        sys.exit("chroma-terminal: not running under Hyprland (HYPRLAND_INSTANCE_SIGNATURE is unset)")
+    return os.path.join(RUNTIME_DIR, "hypr", sig)
+
+
+def hyprctl(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout
+
+
+def lua_string(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def check_hyprland():
+    if not shutil.which("hyprctl"):
+        sys.exit("chroma-terminal: hyprctl not found")
+    if hyprctl("eval", "return 1").strip() != "ok":
+        sys.exit("chroma-terminal: needs a Hyprland with the Lua config (`hyprctl eval` failed)")
+
+
+def theme_colours():
+    """The theme's (focused, unfocused) border, first colour of each, as rgba()."""
+    out = []
+    for option, fallback in (("general:col.active_border", "rgba(ffffffff)"),
+                             ("general:col.inactive_border", "rgba(595959aa)")):
+        data = json.loads(hyprctl("-j", "getoption", option) or "{}")
+        words = str(data.get("gradient") or "").split()
+        colour = next((w for w in words if not w.endswith("deg")), None)
+        # Hyprland prints AARRGGBB.
+        out.append(f"rgba({colour[2:]}{colour[:2]})" if colour and len(colour) == 8 else fallback)
+    return out
+
+
+class Painter:
+    """Each colour is a window rule matched by a tag; windows get the tag.
+
+    Rules rather than set_prop: a set_prop colour can't be removed, so the
+    window could never go back to the theme border. Dropping the tag does
+    that, and the theme border keeps following theme changes.
+    """
+
+    def __init__(self, config):
+        self.config = config
+        self.config_mtime = None
+        self.lock = threading.Lock()
+        self.applied = {}        # address -> tag last given (None = theme border)
+        self.rules = set()       # tags whose rule exists
+        self.overridden = set()  # windows with a set_prop colour that can't be removed
+        self.dirty = set()
+        self.slots = {}          # open project -> palette index
+        self.mode = read_mode()
+
+    def reload_config(self):
+        """Pick up a saved config. True when it changed."""
+        config, mtime, error = load_config()
+        if mtime == self.config_mtime:
+            return False
+        self.config_mtime = mtime
+        if error:
+            notify(f"Config error, keeping the old colours:\n{error}", 6000)
+            return False
+        self.config = config
+        self.applied.clear()
+        self.slots.clear()
+        return True
+
+    def terminals(self):
+        clients = json.loads(hyprctl("-j", "clients") or "[]")
+        terms = [c for c in clients if c.get("class") in self.config.terminals and c.get("pid", 0) > 0]
+        # Windows sharing one process (a terminal server) can't be told apart.
+        counts = {}
+        for c in terms:
+            counts[c["pid"]] = counts.get(c["pid"], 0) + 1
+        return {c["address"]: c for c in terms if counts[c["pid"]] == 1}
+
+    @staticmethod
+    def key(project, agent):
+        # An agent outside any project is coloured like a project of its own.
+        return project or ("agent:" + agent if agent else None)
+
+    def assign(self, keys):
+        """Give each open project a palette colour.
+
+        A project keeps its colour while it's open. A new project takes its
+        own slot when that's at least one step away from every other open
+        project; otherwise the closest slot that is; otherwise any free one.
+        Projects with a fixed colour take no slot, but block the palette
+        colour they use.
+        """
+        palette, n = self.config.palette, len(self.config.palette)
+        keys = {k for k in keys if k not in self.config.projects}
+        for gone in set(self.slots) - keys:
+            del self.slots[gone]
+        pinned = {palette.index(c) for k, c in self.config.projects.items() if c in palette}
+        for key in sorted(keys - set(self.slots)):
+            used = set(self.slots.values()) | pinned
+            want = palette_slot(key, n)
+            order = [(want + d) % n for step in range(n) for d in ((step, -step) if step else (0,))]
+
+            def gap(slot):
+                return min((min(abs(slot - u), n - abs(slot - u)) for u in used), default=n)
+
+            pick = next((sl for sl in order if gap(sl) >= 2), None)
+            if pick is None:
+                pick = next((sl for sl in order if gap(sl) >= 1), want)
+            self.slots[key] = pick
+
+    def colour_for(self, project, agent):
+        if self.mode == "agent":
+            return self.config.agents[agent] if agent else None
+        if not agent and not self.config.plain_terminals:
+            return None
+        key = self.key(project, agent)
+        if key is None:
+            return None
+        if key in self.config.projects:
+            return self.config.projects[key]
+        return self.config.palette[self.slots[key]]
+
+    def ensure_rule(self, tag, colour):
+        if tag in self.rules:
+            return
+        # Focused colour, then unfocused; the angle ends each gradient.
+        value = f"{rgba(colour)} 0deg {rgba(dim(colour, self.config.inactive_dim))} 0deg"
+        hyprctl("eval", "hl.window_rule({ name = %s, match = { tag = %s }, border_color = %s })"
+                % (lua_string(tag), lua_string(tag), lua_string(value)))
+        self.rules.add(tag)
+
+    def apply(self, client, colour):
+        address = client["address"]
+        window = lua_string("address:" + address)
+        tag = TAG_PREFIX + hex6(colour) if colour else None
+        cmds = []
+        for old in client.get("tags", []):
+            if old.startswith(TAG_PREFIX) and old != tag:
+                cmds.append("dispatch hl.dsp.window.tag({ tag = %s, window = %s })"
+                            % (lua_string("-" + old), window))
+        if tag and tag not in client.get("tags", []):
+            self.ensure_rule(tag, colour)
+            cmds.append("dispatch hl.dsp.window.tag({ tag = %s, window = %s })"
+                        % (lua_string("+" + tag), window))
+        if cmds:
+            hyprctl("--batch", " ; ".join(cmds))
+        # If something already set this window's border with set_prop, that
+        # colour beats every rule and can't be removed: keep setting it the
+        # same way until the window closes.
+        if address not in self.overridden:
+            got = hyprctl("getprop", "address:" + address, "active_border_color").strip()
+            if colour:
+                expected = f"ff{hex6(colour)} 0deg"
+            else:
+                data = json.loads(hyprctl("-j", "getoption", "general:col.active_border") or "{}")
+                expected = str(data.get("gradient") or "")
+            if not got or got == expected:
+                return
+            self.overridden.add(address)
+        if colour:
+            values = (rgba(colour), rgba(dim(colour, self.config.inactive_dim)))
+        else:
+            values = theme_colours()
+        hyprctl("--batch", " ; ".join(
+            "dispatch hl.dsp.window.set_prop({ window = %s, prop = %s, value = %s })"
+            % (window, lua_string(prop), lua_string(value))
+            for prop, value in zip(("active_border_color", "inactive_border_color"), values)))
+
+    def paint(self, verbose=False):
+        with self.lock:
+            self.reload_config()
+            self.mode = read_mode()
+            agents = set(self.config.agents)
+        terms = self.terminals()
+        table = process_table()
+        seen = {a: inspect(table, c["pid"], agents) for a, c in terms.items()}
+        with self.lock:
+            for gone in set(self.applied) - set(terms):
+                del self.applied[gone]
+                self.overridden.discard(gone)
+            plain = self.config.plain_terminals
+            self.assign({self.key(p, a) for p, a in seen.values() if a or (plain and p)} - {None})
+            for address, client in terms.items():
+                project, agent = seen[address]
+                colour = self.colour_for(project, agent)
+                if verbose:
+                    print(f"{address}  {project or '-':24} {agent or '-':12} "
+                          f"{'#' + hex6(colour) if colour else 'theme border'}")
+                if self.applied.get(address, "unset") != colour:
+                    self.apply(client, colour)
+                    self.applied[address] = colour
+
+    def mark(self, address):
+        with self.lock:
+            self.dirty.add(address)
+
+    def reloaded(self):
+        # A Hyprland config reload (a theme change does one) drops rules made
+        # at run time. Make them again, and recheck the theme border.
+        with self.lock:
+            self.rules.clear()
+            self.applied.clear()
+        for client in self.terminals().values():
+            for t in client.get("tags", []):
+                if t.startswith(TAG_PREFIX) and len(t) == len(TAG_PREFIX) + 6:
+                    with self.lock:
+                        self.ensure_rule(t, parse_colour(t[len(TAG_PREFIX):], "tag"))
+        self.paint()
+
+
+def listen(painter):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(os.path.join(hypr_dir(), ".socket2.sock"))
+    buf = b""
+    while True:
+        data = sock.recv(4096)
+        if not data:
+            os._exit(0)  # Hyprland went away
+        buf += data
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            event, _, payload = line.decode(errors="replace").partition(">>")
+            if event in ("openwindow", "windowtitlev2"):
+                address = "0x" + payload.split(",", 1)[0]
+                painter.mark(address)
+                if event == "openwindow":
+                    # The shell and agent start a moment after the window.
+                    for delay in (1.0, 3.0):
+                        threading.Timer(delay, painter.mark, args=(address,)).start()
+            elif event == "configreloaded":
+                threading.Timer(0.5, painter.reloaded).start()
+
+
+def config_saved(painter):
+    try:
+        return os.stat(CONFIG_FILE).st_mtime != painter.config_mtime
+    except OSError:
+        return painter.config_mtime is not None
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if "--init-config" in args:
+        init_config()
+        return
+    if "--toggle" in args:
+        toggle()
+        return
+    check_hyprland()
+    config, _, error = load_config()
+    if error:
+        sys.exit(f"chroma-terminal: {CONFIG_FILE}: {error}")
+    painter = Painter(config)
+    if "--once" in args:
+        painter.paint(verbose=True)
+        return
+    with open(PID_FILE, "w") as f:
+        f.write(f"{os.getpid()}\n")
+    switched = threading.Event()
+    signal.signal(signal.SIGUSR1, lambda *_: switched.set())
+    threading.Thread(target=listen, args=(painter,), daemon=True).start()
+    painter.paint()
+    last_full = time.monotonic()
+    while True:
+        # Sleep, but wake at once when --toggle switches the mode.
+        switched.wait(DEBOUNCE_SECONDS)
+        with painter.lock:
+            dirty, painter.dirty = painter.dirty, set()
+        if switched.is_set():
+            switched.clear()
+            painter.paint()
+        elif dirty or config_saved(painter) or time.monotonic() - last_full >= RESCAN_SECONDS:
+            painter.paint()
+            last_full = time.monotonic()
+
+
+if __name__ == "__main__":
+    main()
