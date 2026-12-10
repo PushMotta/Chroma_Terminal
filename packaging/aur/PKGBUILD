@@ -1,0 +1,18 @@
+# Maintainer: PushMotta <274890331+PushMotta@users.noreply.github.com>
+pkgname=chroma-terminal
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Colour Hyprland terminal borders by the project or coding agent running in them"
+arch=('any')
+url="https://github.com/PushMotta/Chroma_Terminal"
+license=('Apache-2.0')
+depends=('python>=3.11' 'hyprland')
+optdepends=('libnotify: notifications for the mode switch and config errors')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('d74a3c2537f5e6c6b127d3792ffd3e558eef7ed2ee499d6d2755c15d213cfe00')
+
+package() {
+  cd "Chroma_Terminal-$pkgver"
+  install -Dm755 chroma-terminal "$pkgdir/usr/bin/chroma-terminal"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
