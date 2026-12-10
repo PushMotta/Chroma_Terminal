@@ -12,6 +12,16 @@ sessions apart at a glance.
   so on.
 - **Plain terminals** keep your theme's normal border.
 
+![Project colours: both agents in weather-app share one colour, pixel-game and api-gateway each have their own, the plain shell keeps the theme border](docs/project-colours.png)
+
+*Project colours.* Claude and Codex both work in `weather-app`, so they
+share a colour. The plain shell, bottom right, keeps the theme border.
+
+![Agent colours: both Claude windows peach, Codex mint, Pi lavender](docs/agent-colours.png)
+
+*Agent colours,* one key press later: both Claude windows are peach, Codex
+mint, Pi lavender.
+
 Colours change by themselves when you `cd` somewhere, start an agent or quit
 one, and follow theme changes.
 
@@ -34,6 +44,14 @@ one, and follow theme changes.
 - `notify-send` (optional) for the mode and config-error notifications
 
 ## Install
+
+**Arch Linux (AUR):**
+
+```sh
+yay -S chroma-terminal      # or paru, or any AUR helper
+```
+
+**Anywhere else:** it's one Python file.
 
 ```sh
 git clone https://github.com/PushMotta/Chroma_Terminal.git

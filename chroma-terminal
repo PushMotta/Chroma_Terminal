@@ -21,12 +21,15 @@ Usage:
   chroma-terminal --toggle       switch between project and agent colours
   chroma-terminal --once         colour every terminal once, print the choices
   chroma-terminal --init-config  write the default config to edit
+  chroma-terminal --version      print the version
 
 Config: $XDG_CONFIG_HOME/chroma-terminal/config.toml, read again on save.
 Needs Hyprland with the Lua config (tested on 0.57) and Python 3.11 or newer.
 https://github.com/PushMotta/Chroma_Terminal
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
+
+__version__ = "0.1.0"
 
 import hashlib
 import json
@@ -352,7 +355,7 @@ class Painter:
         self.config = config
         self.config_mtime = None
         self.lock = threading.Lock()
-        self.applied = {}        # address -> tag last given (None = theme border)
+        self.applied = {}        # address -> (pid, colour last given; None = theme border)
         self.rules = set()       # tags whose rule exists
         self.overridden = set()  # windows with a set_prop colour that can't be removed
         self.dirty = set()
@@ -368,9 +371,15 @@ class Painter:
         if error:
             notify(f"Config error, keeping the old colours:\n{error}", 6000)
             return False
+        if config.palette != self.config.palette:
+            self.slots.clear()
+        else:
+            # Projects keep their colours, unless a new pin took one.
+            pinned = {config.palette.index(c) for c in config.projects.values() if c in config.palette}
+            self.slots = {k: sl for k, sl in self.slots.items()
+                          if k not in config.projects and sl not in pinned}
         self.config = config
         self.applied.clear()
-        self.slots.clear()
         return True
 
     def terminals(self):
@@ -481,9 +490,12 @@ class Painter:
         table = process_table()
         seen = {a: inspect(table, c["pid"], agents) for a, c in terms.items()}
         with self.lock:
-            for gone in set(self.applied) - set(terms):
-                del self.applied[gone]
-                self.overridden.discard(gone)
+            for address in list(self.applied):
+                # Gone, or the address now belongs to a new window (Hyprland
+                # reuses the address of a closed one).
+                if address not in terms or self.applied[address][0] != terms[address]["pid"]:
+                    del self.applied[address]
+                    self.overridden.discard(address)
             plain = self.config.plain_terminals
             self.assign({self.key(p, a) for p, a in seen.values() if a or (plain and p)} - {None})
             for address, client in terms.items():
@@ -492,9 +504,10 @@ class Painter:
                 if verbose:
                     print(f"{address}  {project or '-':24} {agent or '-':12} "
                           f"{'#' + hex6(colour) if colour else 'theme border'}")
-                if self.applied.get(address, "unset") != colour:
+                state = (client["pid"], colour)
+                if self.applied.get(address) != state:
                     self.apply(client, colour)
-                    self.applied[address] = colour
+                    self.applied[address] = state
 
     def mark(self, address):
         with self.lock:
@@ -548,6 +561,9 @@ def main():
     args = sys.argv[1:]
     if args and args[0] in ("-h", "--help"):
         print(__doc__.strip())
+        return
+    if args and args[0] in ("-V", "--version"):
+        print(f"chroma-terminal {__version__}")
         return
     if "--init-config" in args:
         init_config()
