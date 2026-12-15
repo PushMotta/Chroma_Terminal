@@ -316,7 +316,8 @@ def hypr_dir():
 
 
 def hyprctl(*args):
-    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout
+    # A stuck Hyprland (or a system out of memory) must not hang the daemon.
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10).stdout
 
 
 def lua_string(s):
@@ -591,12 +592,20 @@ def main():
         switched.wait(DEBOUNCE_SECONDS)
         with painter.lock:
             dirty, painter.dirty = painter.dirty, set()
-        if switched.is_set():
-            switched.clear()
-            painter.paint()
-        elif dirty or config_saved(painter) or time.monotonic() - last_full >= RESCAN_SECONDS:
-            painter.paint()
-            last_full = time.monotonic()
+        # One failed scan (hyprctl printing an error instead of JSON, a timeout,
+        # fork failing under memory pressure) must not end the daemon: log it
+        # and try again on the next tick.
+        try:
+            if switched.is_set():
+                switched.clear()
+                painter.paint()
+            elif dirty or config_saved(painter) or time.monotonic() - last_full >= RESCAN_SECONDS:
+                painter.paint()
+                last_full = time.monotonic()
+        except Exception as e:
+            print(f"chroma-terminal: scan failed, retrying: {e!r}", file=sys.stderr, flush=True)
+            with painter.lock:
+                painter.dirty.update(dirty)
 
 
 if __name__ == "__main__":
